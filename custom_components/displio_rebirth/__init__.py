@@ -14,6 +14,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.typing import ConfigType
 
 from .api import DisplioClient, DisplioError
 from .const import (
@@ -35,6 +36,8 @@ PLATFORMS: list[Platform] = [
     Platform.BINARY_SENSOR,
     Platform.BUTTON,
 ]
+
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 SCHEMA_DISPLAY_TEXT = vol.Schema(
     {
@@ -99,7 +102,9 @@ def _resolve_coordinators(
     """Resolve target Displio coordinator(s) from an optional HA device_id."""
     entries: dict[str, DisplioCoordinator] = hass.data.get(DOMAIN, {})
     if not entries:
-        raise HomeAssistantError("No Displio Rebirth devices are configured")
+        raise HomeAssistantError(
+            "No Displio Rebirth device is currently online/loaded (check Wi-Fi sleep or power)"
+        )
 
     if not device_id:
         return [next(iter(entries.values()))]
@@ -237,6 +242,17 @@ def _register_services(hass: HomeAssistant) -> None:
     hass.services.async_register(DOMAIN, SERVICE_BEEP, handle_beep, schema=SCHEMA_BEEP)
 
 
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Set up the Displio Rebirth integration and register domain services.
+
+    Services are registered here (rather than only after a config entry's first
+    refresh) so automations never fail with `service_not_found` Repairs errors
+    when the Displio is sleeping or unreachable at Home Assistant startup.
+    """
+    _register_services(hass)
+    return True
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Displio Rebirth from a config entry."""
     session = async_get_clientsession(hass)
@@ -266,15 +282,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a Displio Rebirth config entry."""
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
-        hass.data[DOMAIN].pop(entry.entry_id, None)
-        if not hass.data[DOMAIN]:
-            for srv in (
-                SERVICE_DISPLAY_TEXT,
-                SERVICE_DISPLAY_GRID,
-                SERVICE_DISPLAY_IMAGE,
-                SERVICE_BEEP,
-            ):
-                hass.services.async_remove(DOMAIN, srv)
+        hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
     return unload_ok
 
 
