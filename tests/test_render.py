@@ -147,3 +147,36 @@ def test_all_vector_icons_draw_cleanly() -> None:
         draw = ImageDraw.Draw(img)
         assert icons.draw_icon(draw, name, 4, 4, 40, fg=0, bg=255) is True
         assert any(px == 0 for px in img.getdata()), f"Icon {name} drew no pixels"
+
+
+def test_bundled_bold_font_is_used() -> None:
+    font = render._load_font(15)
+    assert font.getname() == ("DejaVu Sans", "Bold")
+
+
+def test_draw_text_thickens_strokes_and_keeps_gaps() -> None:
+    font = render._load_font(15)
+
+    def ink_count(fill: int, bg: int, thick: bool) -> int:
+        img = Image.new("L", (80, 30), bg)
+        draw = ImageDraw.Draw(img)
+        if thick:
+            render._draw_text(draw, (4, 4), "eis", fill=fill, font=font)
+        else:
+            draw.text((4, 4), "eis", fill=fill, font=font)
+        return sum(1 for px in img.getdata() if (px >= 128) == (fill >= 128))
+
+    # Dark on light gets heavier, light on dark heavier still.
+    dark_gain = ink_count(0, 255, True) - ink_count(0, 255, False)
+    light_gain = ink_count(255, 0, True) - ink_count(255, 0, False)
+    assert 0 < dark_gain < light_gain
+
+    # The dot of an "i" stays separated from its stem.
+    img = Image.new("L", (30, 30), 255)
+    render._draw_text(ImageDraw.Draw(img), (4, 4), "i", fill=0, font=font)
+    box = img.point(lambda v: 255 - v).getbbox()
+    rows = [
+        any(img.getpixel((x, y)) < 128 for x in range(box[0], box[2]))
+        for y in range(box[1], box[3])
+    ]
+    assert False in rows

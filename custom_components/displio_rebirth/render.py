@@ -12,34 +12,77 @@ import textwrap
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 
 from .const import EPD_FB_SIZE, EPD_HEIGHT, EPD_WIDTH
 from .icons import draw_icon, normalize_icon_name
 
-_FONT_CANDIDATES = (
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    "/usr/share/fonts/ttf-dejavu/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/ttf-dejavu/DejaVuSans.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-)
+# DejaVu Sans Bold ships with the integration: on a 1-bit E-Ink panel regular
+# weights lose their thin strokes, and Home Assistant containers carry no system
+# fonts, which used to leave Pillow's thin built-in font as the only choice.
+_BUNDLED_FONT = Path(__file__).parent / "fonts" / "DejaVuSans-Bold.ttf"
 
 
 def _load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    """Load a clean TrueType font with fallback to Pillow's built-in font."""
-    candidates = _FONT_CANDIDATES if bold else tuple(reversed(_FONT_CANDIDATES))
-    for path in candidates:
-        if Path(path).is_file():
-            try:
-                return ImageFont.truetype(path, size=size)
-            except OSError:
-                continue
+    """Load the bundled bold font, falling back to Pillow's built-in font.
+
+    ``bold`` is kept for call-site readability; every weight renders bold so
+    that small text stays legible once thresholded to 1 bit per pixel.
+    """
+    try:
+        return ImageFont.truetype(str(_BUNDLED_FONT), size=size)
+    except OSError:
+        pass
     try:
         return ImageFont.load_default(size=size)
     except TypeError:
         return ImageFont.load_default()
+
+
+def _draw_text(
+    draw: ImageDraw.ImageDraw,
+    xy: tuple[int, int],
+    text: str,
+    fill: int,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+) -> None:
+    """Draw text with strokes thickened for a 1-bit E-Ink panel.
+
+    Even in a bold face the horizontal strokes of small glyphs are a single
+    pixel high, and aged E-Ink panels wash those out. Strokes are extended
+    by one pixel, except where that would close a small gap (the dot of an
+    "i", the counter of an "e").
+    """
+    if not text:
+        return
+    left, top, right, bottom = draw.textbbox(xy, text, font=font)
+    pad = 3
+    size = (right - left + 2 * pad, bottom - top + 2 * pad)
+    if size[0] <= 2 * pad:
+        return
+    mask = Image.new("L", size, 0)
+    ImageDraw.Draw(mask).text((xy[0] - left + pad, xy[1] - top + pad), text, fill=255, font=font)
+    ink = mask.point(lambda v: 255 if v >= 128 else 0)
+    if fill >= 128:
+        # Light text on a dark panel: on the E-Ink panel the surrounding black
+        # bleeds about a pixel into the glyphs, so thin arms (the "r" in
+        # "Indoor") vanish unless the strokes grow in every direction.
+        for dx, dy in ((0, 1), (1, 0), (0, -1), (-1, 0)):
+            ink = _thicken(ink, dx, dy, gap=1)
+    else:
+        # Dark text on a light panel: the same bleed already fattens the
+        # glyphs, so only the horizontal strokes are thickened, and never
+        # into a counter two pixels or less high (the "s", "e", "a").
+        ink = _thicken(ink, 0, 1, gap=2)
+    draw.bitmap((left - pad, top - pad), ink, fill=fill)
+
+
+def _thicken(ink: Image.Image, dx: int, dy: int, gap: int) -> Image.Image:
+    """Extend inked pixels by (dx, dy) unless other ink lies within ``gap`` pixels beyond."""
+    extra = ImageChops.subtract(ImageChops.offset(ink, dx, dy), ink)
+    for n in range(1, gap + 1):
+        extra = ImageChops.subtract(extra, ImageChops.offset(ink, -dx * n, -dy * n))
+    return ImageChops.lighter(ink, extra)
 
 
 def _text_size(
@@ -61,7 +104,7 @@ def _draw_centered(
     fill: int,
 ) -> None:
     tw, _ = _text_size(draw, text, font)
-    draw.text((cx - tw // 2, y), text, fill=fill, font=font)
+    _draw_text(draw, (cx - tw // 2, y), text, fill=fill, font=font)
 
 
 def _fit_font(
@@ -181,11 +224,11 @@ def _render_split_card(
                     for wl in textwrap.wrap(ln, width=20) or [""]:
                         if y + 18 > h - 24:
                             break
-                        draw.text((10, y), wl, fill=dark, font=fb)
+                        _draw_text(draw, (10, y), wl, fill=dark, font=fb)
                         y += 18
 
         if details:
-            draw.line([(8, h - 34), (w - 8, h - 34)], fill=dark, width=1)
+            draw.line([(8, h - 34), (w - 8, h - 34)], fill=dark, width=2)
             cols = min(2, len(details))
             col_w = w // cols
             fd = _load_font(13, bold=False)
@@ -195,9 +238,9 @@ def _render_split_card(
                 dx = idx * col_w + 8
                 if d_icon and draw_icon(draw, d_icon, dx, h - 26, 16, fg=dark, bg=light):
                     dx += 20
-                draw.text((dx, h - 24), d_text[:10], fill=dark, font=fd)
+                _draw_text(draw, (dx, h - 24), d_text[:10], fill=dark, font=fd)
         elif footer:
-            draw.line([(8, h - 28), (w - 8, h - 28)], fill=dark, width=1)
+            draw.line([(8, h - 28), (w - 8, h - 28)], fill=dark, width=2)
             ff = _load_font(13, bold=False)
             _draw_centered(draw, w // 2, h - 22, footer[:22], ff, dark)
     else:
@@ -225,7 +268,7 @@ def _render_split_card(
             lines = body.splitlines()
             if len(lines) == 1 and len(lines[0]) <= 10:
                 fb = _fit_font(draw, lines[0], rw, 34, 18, bold=True)
-                draw.text((rx, y), lines[0], fill=dark, font=fb)
+                _draw_text(draw, (rx, y), lines[0], fill=dark, font=fb)
                 y += 46
             else:
                 fb = _load_font(15, bold=False)
@@ -233,7 +276,7 @@ def _render_split_card(
                     for wl in textwrap.wrap(ln, width=16) or [""]:
                         if y + 19 > h - 26:
                             break
-                        draw.text((rx, y), wl, fill=dark, font=fb)
+                        _draw_text(draw, (rx, y), wl, fill=dark, font=fb)
                         y += 19
 
         if details:
@@ -242,18 +285,18 @@ def _render_split_card(
             for item in details[:3]:
                 if dy + 24 > h - 4:
                     break
-                draw.line([(rx, dy - 4), (w - 8, dy - 4)], fill=dark, width=1)
+                draw.line([(rx, dy - 4), (w - 8, dy - 4)], fill=dark, width=2)
                 d_icon = item.get("icon", "") if isinstance(item, dict) else ""
                 d_text = str(item.get("text", "") if isinstance(item, dict) else item)
                 tx = rx
                 if d_icon and draw_icon(draw, d_icon, tx, dy + 2, 18, fg=dark, bg=light):
                     tx += 24
-                draw.text((tx, dy + 2), d_text[:14], fill=dark, font=fd)
+                _draw_text(draw, (tx, dy + 2), d_text[:14], fill=dark, font=fd)
                 dy += 30
         elif footer:
-            draw.line([(rx, h - 28), (w - 8, h - 28)], fill=dark, width=1)
+            draw.line([(rx, h - 28), (w - 8, h - 28)], fill=dark, width=2)
             ff = _load_font(13, bold=False)
-            draw.text((rx, h - 22), footer[:18], fill=dark, font=ff)
+            _draw_text(draw, (rx, h - 22), footer[:18], fill=dark, font=ff)
 
     return _finalize_canvas(img, orientation)
 
@@ -282,10 +325,10 @@ def _render_list_card(
         hx += 38
     if title:
         ft = _fit_font(draw, title, w - hx - 8, 22, 14, bold=True)
-        draw.text((hx, 6), title, fill=fg, font=ft)
+        _draw_text(draw, (hx, 6), title, fill=fg, font=ft)
     if subtitle:
         fs = _load_font(13, bold=False)
-        draw.text((hx, 30), subtitle[:26], fill=fg, font=fs)
+        _draw_text(draw, (hx, 30), subtitle[:26], fill=fg, font=fs)
 
     y = 48
     draw.line([(8, y), (w - 8, y)], fill=fg, width=2)
@@ -303,13 +346,13 @@ def _render_list_card(
             break
         # Small bullet dot
         draw.ellipse([10, y + 6, 15, y + 11], fill=fg)
-        draw.text((22, y), item[:max_chars], fill=fg, font=fi)
+        _draw_text(draw, (22, y), item[:max_chars], fill=fg, font=fi)
         y += 22
 
     if footer:
-        draw.line([(8, h - 24), (w - 8, h - 24)], fill=fg, width=1)
+        draw.line([(8, h - 24), (w - 8, h - 24)], fill=fg, width=2)
         ff = _load_font(12, bold=False)
-        draw.text((10, h - 19), footer[:34], fill=fg, font=ff)
+        _draw_text(draw, (10, h - 19), footer[:34], fill=fg, font=ff)
 
     return _finalize_canvas(img, orientation)
 
@@ -370,7 +413,7 @@ def render_text_card(
             draw_icon(draw, icon, tx, 5, 24, fg=bg, bg=fg)
             tx += 30
         ft = _fit_font(draw, title, w - tx - 8, 20, 13, bold=True)
-        draw.text((tx, 6), title, fill=bg, font=ft)
+        _draw_text(draw, (tx, 6), title, fill=bg, font=ft)
         y = 42
     elif normalize_icon_name(icon):
         draw_icon(draw, icon, margin_x, y, 36, fg=fg, bg=bg)
@@ -398,7 +441,7 @@ def render_text_card(
         for ln in wrapped:
             if y + line_h > max_y:
                 break
-            draw.text((margin_x, y), ln, fill=fg, font=fb)
+            _draw_text(draw, (margin_x, y), ln, fill=fg, font=fb)
             y += line_h
 
     if footer:
@@ -453,7 +496,7 @@ def render_grid_card(
         if has_icon and value:
             draw_icon(draw, icon, x0 + 6, mid_y + 2, 26, fg=t_fg, bg=t_bg)
             fv = _fit_font(draw, value, tw - 40, 26, 13, bold=True)
-            draw.text((x0 + 36, mid_y + 4), value, fill=t_fg, font=fv)
+            _draw_text(draw, (x0 + 36, mid_y + 4), value, fill=t_fg, font=fv)
         elif has_icon:
             draw_icon(draw, icon, x0 + (tw - 36) // 2, mid_y, 36, fg=t_fg, bg=t_bg)
         elif value:
